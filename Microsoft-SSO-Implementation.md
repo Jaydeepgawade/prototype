@@ -2,6 +2,25 @@
 
 A generic .NET 8 MVC integration guide for an existing application with normal username/password authentication and optional Microsoft SSO per organization. All values are examples; no real organization details or credentials are included.
 
+## Reference map — read in implementation order
+
+This is the only guide you need to open for the SSO module. All code snippets below belong to the indicated files in your existing projects; no separate documentation files are required.
+
+| Order | Target file / location | Reference |
+|---|---|---|
+| 1 | Entra MVC and API registrations | [Setup](#2-packages-and-local-development) |
+| 2 | MVC/appsettings.json | [Configuration](#3-mvc-appsettingsjson) |
+| 3 | MVC/Program.cs | [Authentication middleware](#4-mvc-programcs) |
+| 4 | MVC/Services/IOrganizationPolicy.cs | [Organization policy](#5-organization-policy) |
+| 5 | Shared/Models/MicrosoftLoginModels.cs | [Models](#6-models) |
+| 6 | MVC/Controllers/AuthController.cs | [Login and callback](#7-authcontrollercs) |
+| 7 | MVC/Views/Auth/Login.cshtml | [Razor view](#8-viewsauthlogincshtml) |
+| 8 | API/appsettings.json, Program.cs and Controllers/MicrosoftSsoController.cs | [API authentication](#9-api-authentication-and-authorization) |
+| 9 | API/Services/ApplicationLoginService.cs, repository and SQL | [Service and repository](#91-api-service-and-repository-reference) |
+| 10 | Local test and deployment | [Troubleshooting](#10-troubleshooting), [Test checklist](#11-test-checklist) |
+
+Use the namespaces of your existing MVC, API and shared model projects; add the corresponding using directives. For a separate MVC/API solution, reference the shared models project from both.
+
 ## 1. Expected behavior
 
 | Situation | Expected behavior |
@@ -27,7 +46,7 @@ dotnet dev-certs https --trust
 
 Use a supported version compatible with your target framework; keep packages patched. Start the MVC app at https://localhost:7200 and the API at https://localhost:7201, or adjust all settings together.
 
-MVC app registration: single tenant, Web platform, exact redirect URI https://localhost:7200/signin-oidc. Add a client credential and configure delegated permission to the API scope. API app registration: expose access_as_user scope; grant consent as required. Authorization code flow with PKCE does not require implicit ID/access token grants. Never commit actual secrets.
+MVC app registration: single tenant, Web platform, exact redirect URI https://localhost:7200/signin-oidc. Add a client credential and configure delegated permission to the API scope. API app registration: expose access_as_user scope; configure requestedAccessTokenVersion = 2 (in the app manifest API settings) and grant consent as required. For v2 access tokens the audience is normally the API application (client) ID; do not accept a token intended for Microsoft Graph or another API. Authorization code flow with PKCE does not require implicit ID/access token grants. Never commit actual secrets.
 
 ## 3. MVC appsettings.json
 
@@ -109,12 +128,16 @@ builder.Services.PostConfigure<OpenIdConnectOptions>("Microsoft", o =>
     o.Prompt = null;
 
     // Do not overwrite existing Microsoft.Identity.Web token events.
+    var previousRemoteFailure = o.Events.OnRemoteFailure;
     o.Events.OnRemoteFailure = async context =>
     {
+        if (previousRemoteFailure != null)
+            await previousRemoteFailure(context);
+        if (context.Result != null) return;
         context.HandleResponse();
         await context.HttpContext.SignOutAsync("MicrosoftSsoCookie");
         context.Response.Redirect(
-            context.Request.PathBase + "/Auth/Login?ssoError=1");
+            context.Request.PathBase.Value + "/Auth/Login?ssoError=true");
     };
 });
 
@@ -536,6 +559,120 @@ CREATE TABLE dbo.ExternalIdentityMapping
 ```
 
 Add the appropriate foreign key to your actual organization/user tables. Provision mappings only through approved administrative workflows. Verify active membership and the SSO policy on every token exchange.
+
+### 9.1 API service and repository reference
+
+The controller validates the Microsoft access token. The service below adds application-level authorization before asking the existing token issuer to create an application token. It fails closed if an organization or user is not eligible.
+
+```csharp
+public sealed record AuthorizedSsoUser(
+    ApplicationUser User, bool IsActive, bool IsSsoEnabled,
+    bool HasApplicationAccess);
+
+public interface IExternalIdentityRepository
+{
+    Task<AuthorizedSsoUser?> FindAsync(
+        string instance, Guid tenantId, Guid objectId,
+        CancellationToken cancellationToken);
+}
+
+public interface IApplicationTokenIssuer
+{
+    // Use the existing application's token issuer.
+    // Bind the token to the authorized user and instance.
+    Task<string?> IssueAsync(
+        ApplicationUser user, string instance,
+        CancellationToken cancellationToken);
+}
+
+public sealed class ApplicationLoginService(
+    IExternalIdentityRepository identities,
+    IApplicationTokenIssuer tokenIssuer) : IApplicationLoginService
+{
+    public async Task<MicrosoftLoginResponse?> SignInMicrosoftAsync(
+        string instance, string tenantId, string objectId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(instance) ||
+            !Guid.TryParse(tenantId, out var tenant) ||
+            !Guid.TryParse(objectId, out var oid))
+            return null;
+
+        var match = await identities.FindAsync(
+            instance, tenant, oid, cancellationToken);
+
+        if (match == null || !match.IsActive || !match.IsSsoEnabled ||
+            !match.HasApplicationAccess || match.User.UserId <= 0)
+            return null;
+
+        var token = await tokenIssuer.IssueAsync(
+            match.User, instance, cancellationToken);
+
+        if (string.IsNullOrWhiteSpace(token))
+            return null;
+
+        return new MicrosoftLoginResponse
+        {
+            Success = true,
+            User = match.User,
+            Token = token
+        };
+    }
+}
+```
+
+Register the service in API Program.cs:
+
+```csharp
+builder.Services.AddScoped<IApplicationLoginService, ApplicationLoginService>();
+// Also register your implementations of IExternalIdentityRepository
+// and IApplicationTokenIssuer from your existing application.
+```
+
+Example parameterized SQL lookup for the repository. Adapt the illustrative Organization and ApplicationUser tables/columns to your actual schema and map the selected fields to AuthorizedSsoUser. The example assumes organization membership is represented by ApplicationUser.InstanceCode; use your real membership and permission joins if different. Do not concatenate input into SQL.
+
+```sql
+SELECT u.UserId, u.UserName, u.EmailId, u.Mobile,
+       u.RoleId, u.BranchCode, u.Designation,
+       u.IsActive, o.IsMicrosoftSsoEnabled,
+       u.HasApplicationAccess
+FROM dbo.ExternalIdentityMapping AS m
+JOIN dbo.Organization AS o
+  ON o.InstanceCode = m.InstanceCode
+JOIN dbo.ApplicationUser AS u
+  ON u.UserId = m.UserId
+ AND u.InstanceCode = m.InstanceCode
+WHERE m.InstanceCode = @Instance
+  AND m.MicrosoftTenantId = @TenantId
+  AND m.MicrosoftObjectId = @ObjectId
+  AND o.IsMicrosoftSsoEnabled = 1
+  AND u.IsActive = 1
+  AND u.HasApplicationAccess = 1;
+```
+
+Repository parameters: @Instance (nvarchar), @TenantId (uniqueidentifier), @ObjectId (uniqueidentifier). Return null for no match; enforce uniqueness and valid foreign keys. The token issuer is intentionally an adapter to the existing application; never substitute a hard-coded token or issue an application JWT before verifying membership and access.
+
+### 9.2 Run locally and verify
+
+After merging the code, configuring real Entra registrations, implementing the two API adapters, and provisioning an authorized test identity, run in two terminals from the respective project directories:
+
+```bash
+# API project
+dotnet restore
+dotnet build
+dotnet run --urls https://localhost:7201
+```
+
+```bash
+# MVC project
+dotnet restore
+dotnet build
+dotnet run --urls https://localhost:7200
+```
+
+Open https://localhost:7200/Auth/Login. Use an ordinary form submission to navigate to Microsoft; confirm the authorization request contains response_type=code and the registered redirect URI, and no forced prompt or login hint. The middleware consumes /signin-oidc and then redirects to the local MVC callback. For a disabled instance, set MicrosoftSso:Enabled=false in the MVC deployment and disable SSO in the backend organization policy; verify both the hidden button and the rejected direct endpoint.
+
+For debugging, check the HTTP status at each boundary: initial MVC challenge (redirect), Microsoft callback (validated by middleware), API token validation (401 for missing/invalid token, typically 403 for insufficient authorization), and final application sign-in. Never log bearer tokens or secrets.
 
 ## 10. Troubleshooting
 
